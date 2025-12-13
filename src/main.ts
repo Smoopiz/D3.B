@@ -16,16 +16,13 @@ const statusPanelDiv = document.createElement("div");
 statusPanelDiv.id = "statusPanel";
 document.body.append(statusPanelDiv);
 
-const START_LOCATION = leaflet.latLng(
-  36.997936938057016,
-  -122.05703507501151,
-);
+const START_LOCATION = leaflet.latLng(36.997936938057016, -122.05703507501151);
 const NULL_ISLAND = leaflet.latLng(0, 0);
 
 const GAME_ZOOM = 19;
 const TILE_DEG = 1e-4;
 const NEARBY_RADIUS = 3;
-const _WIN_THRESHOLD = 32;
+const _WIN_THRESHOLD = 64;
 
 const SPAWN_PROB = 0.35;
 
@@ -49,11 +46,11 @@ leaflet
   .addTo(map);
 
 let playerLatLng = START_LOCATION;
-const playerMarker = leaflet
-  .marker(playerLatLng)
-  .addTo(map)
-  .bindTooltip("You");
+const playerMarker = leaflet.marker(playerLatLng).addTo(map).bindTooltip("You");
 
+// -----------------------------
+// Cell math / utilities
+// -----------------------------
 function latLngToCell(latlng: leaflet.LatLng): CellId {
   const i = Math.floor((latlng.lat - NULL_ISLAND.lat) / TILE_DEG);
   const j = Math.floor((latlng.lng - NULL_ISLAND.lng) / TILE_DEG);
@@ -63,10 +60,7 @@ function latLngToCell(latlng: leaflet.LatLng): CellId {
 function cellToBounds(cell: CellId): leaflet.LatLngBounds {
   const lat0 = NULL_ISLAND.lat + cell.i * TILE_DEG;
   const lng0 = NULL_ISLAND.lng + cell.j * TILE_DEG;
-  return leaflet.latLngBounds(
-    [lat0, lng0],
-    [lat0 + TILE_DEG, lng0 + TILE_DEG],
-  );
+  return leaflet.latLngBounds([lat0, lng0], [lat0 + TILE_DEG, lng0 + TILE_DEG]);
 }
 
 function manhattan(a: CellId, b: CellId) {
@@ -119,6 +113,57 @@ function cellKey(cell: CellId): string {
   return `${cell.i},${cell.j}`;
 }
 
+// -----------------------------
+// Gameplay state (D3.b memoryless cells)
+// -----------------------------
+let holding: number | null = null;
+
+// Overrides exist ONLY while a cell is visible.
+// When a cell despawns, we delete the override (memoryless).
+const cellValueOverrides: Map<string, number> = new Map();
+
+let hasWon = false;
+
+function getCellValue(cell: CellId): number {
+  const key = cellKey(cell);
+  return cellValueOverrides.get(key) ?? baseValue(cell);
+}
+
+function setCellValue(cell: CellId, v: number) {
+  const key = cellKey(cell);
+  cellValueOverrides.set(key, v);
+
+  const item = drawn.get(key);
+  if (item) item.label.setIcon(makeLabel(labelTextFor(v)));
+}
+
+function updateStatusPanel() {
+  if (hasWon) return;
+  statusPanelDiv.textContent = holding === null
+    ? "Holding: (none)"
+    : `Holding: ${holding}`;
+}
+
+function maybeWin(v: number) {
+  if (hasWon) return;
+  if (v >= _WIN_THRESHOLD) {
+    hasWon = true;
+    statusPanelDiv.textContent =
+      `🎉 Victory! Crafted ${v} (threshold ${_WIN_THRESHOLD})`;
+
+    // Optional: disable movement buttons so it's obvious the game ended
+    for (const id of ["moveNorth", "moveSouth", "moveWest", "moveEast"]) {
+      (document.getElementById(id) as HTMLButtonElement | null)?.setAttribute(
+        "disabled",
+        "true",
+      );
+    }
+  }
+}
+
+// -----------------------------
+// Drawing / updating cells
+// -----------------------------
 function styleCell(cell: CellId) {
   const item = drawn.get(cellKey(cell));
   if (!item) return;
@@ -132,17 +177,53 @@ function styleCell(cell: CellId) {
 
 function drawCell(cell: CellId) {
   const bounds = cellToBounds(cell);
-  const rect = leaflet.rectangle(bounds, { weight: 1, fillOpacity: 0.05 })
+  const rect = leaflet
+    .rectangle(bounds, { weight: 1, fillOpacity: 0.05 })
     .addTo(map);
+
   const center = bounds.getCenter();
-  const v = baseValue(cell);
+  const v = getCellValue(cell);
 
   const label = leaflet
     .marker(center, { icon: makeLabel(labelTextFor(v)), interactive: false })
     .addTo(map);
 
   rect.on("click", () => {
+    if (hasWon) return;
     if (!nearby(cell)) return;
+
+    const current = getCellValue(cell);
+
+    // PICK UP (only if hand empty and cell has something)
+    if (holding === null && current > 0) {
+      holding = current;
+      setCellValue(cell, 0);
+      updateStatusPanel();
+      return;
+    }
+
+    // PLACE / MERGE (only if holding something)
+    if (holding !== null) {
+      // Place into empty cell
+      if (current === 0) {
+        setCellValue(cell, holding);
+        holding = null;
+        updateStatusPanel();
+        return;
+      }
+
+      // Merge if same value
+      if (current === holding) {
+        const newV = current + holding;
+        setCellValue(cell, newV);
+        holding = null;
+        updateStatusPanel();
+        maybeWin(newV);
+        return;
+      }
+
+      // Otherwise do nothing (you could implement swap here if desired)
+    }
   });
 
   const info: DrawnCell = { rect, label, cell };
@@ -169,10 +250,16 @@ function updateVisibleCells() {
       const cell: CellId = { i, j };
       const key = cellKey(cell);
       needed.add(key);
+
       if (!drawn.has(key)) {
         drawCell(cell);
       } else {
         styleCell(cell);
+        // keep label in sync with current (override or base)
+        const item = drawn.get(key);
+        if (item) {
+          item.label.setIcon(makeLabel(labelTextFor(getCellValue(cell))));
+        }
       }
     }
   }
@@ -182,6 +269,9 @@ function updateVisibleCells() {
       map.removeLayer(value.rect);
       map.removeLayer(value.label);
       drawn.delete(key);
+
+      // D3.b memoryless behavior: forget state when cell leaves screen
+      cellValueOverrides.delete(key);
     }
   }
 }
@@ -200,7 +290,12 @@ function restyleAllVisibleCells() {
   }
 }
 
+// -----------------------------
+// Player movement
+// -----------------------------
 function movePlayer(di: number, dj: number) {
+  if (hasWon) return;
+
   playerLatLng = leaflet.latLng(
     playerLatLng.lat + di * TILE_DEG,
     playerLatLng.lng + dj * TILE_DEG,
@@ -211,6 +306,9 @@ function movePlayer(di: number, dj: number) {
   restyleAllVisibleCells();
 }
 
+// -----------------------------
+// UI
+// -----------------------------
 controlPanelDiv.innerHTML = `
   <div><strong>Cache Crafter</strong></div>
   <div class="controls-row">
@@ -226,7 +324,7 @@ controlPanelDiv.innerHTML = `
   </div>
 `;
 
-statusPanelDiv.textContent = "Holding: (none)";
+updateStatusPanel();
 
 const btnNorth = document.getElementById("moveNorth") as
   | HTMLButtonElement
